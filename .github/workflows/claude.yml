@@ -1,15 +1,19 @@
-# Claude reviews every pull request and answers @claude in PRs and issues.
+# Claude reviews every pull request (code review in the style of CodeRabbit, security review in
+# the style of Strix) and answers @claude in PRs and issues.
 # Installed in all repos by home-wifi github/install-claude.ps1: edit it there, not here.
 name: Claude
 on:
   pull_request:
-    types: [opened, ready_for_review, reopened]
+    types: [opened, synchronize, ready_for_review, reopened]
   issue_comment:
     types: [created]
   pull_request_review_comment:
     types: [created]
   pull_request_review:
     types: [submitted]
+
+env:
+  TOOLS: mcp__github_inline_comment__create_inline_comment,Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*),Bash(git log:*),Bash(git diff:*),Read,Grep,Glob
 
 jobs:
   review:
@@ -25,7 +29,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          fetch-depth: 1
+          fetch-depth: 0
       - uses: anthropics/claude-code-action@v1
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -33,21 +37,126 @@ jobs:
           prompt: |
             REPO: ${{ github.repository }}
             PR NUMBER: ${{ github.event.pull_request.number }}
-            The PR branch is checked out in the working directory; read CLAUDE.md if there is one.
+            EVENT: ${{ github.event.action }} (synchronize = new commits were pushed)
+            BASE: ${{ github.event.pull_request.base.sha }}  HEAD: ${{ github.event.pull_request.head.sha }}
+            The PR branch is checked out with full history; read CLAUDE.md if there is one.
 
-            Review this pull request like a careful senior engineer. Report only what matters:
-            bugs and broken behaviour, security problems, data loss, missing error handling at
-            boundaries, and breaks of the rules in CLAUDE.md. Skip style nits and praise.
-            Check each finding against the code before you post it; leave out what you are
-            unsure of.
+            You are the code reviewer. Review the way CodeRabbit does.
 
-            Post each finding as an inline comment on the line it is about
-            (mcp__github_inline_comment__create_inline_comment with confirmed: true): what is
-            wrong, a concrete case where it fails, and the fix. Then post one short summary with
-            `gh pr comment`: the verdict in one line and the findings by severity. With nothing
-            to report, the summary is one line saying so. Only post GitHub comments.
-          claude_args: |
-            --allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*),Read,Grep,Glob"
+            Scope: on `opened`, `reopened` or `ready_for_review`, the whole PR (`gh pr diff`).
+            On `synchronize`, read the earlier "Claude review" comments with
+            `gh pr view --comments`, take the last reviewed HEAD sha from them, and review only
+            `git diff <that sha> HEAD`. Never repeat a comment that is already on the PR.
+
+            Look for: bugs and edge cases, broken behaviour, race conditions, missing error
+            handling at boundaries, data loss, performance traps, breaks of CLAUDE.md rules,
+            dead or duplicated code, and missing tests for new logic. Check every finding
+            against the code before posting; leave out what you are unsure of.
+
+            1. Inline comments, one per finding, on the exact lines
+               (mcp__github_inline_comment__create_inline_comment, confirmed: true). Format:
+
+               _⚠️ Potential issue_ | _🔴 Critical_   (or 🟠 Major, 🟡 Minor)
+               _🛠️ Refactor suggestion_ | _🟠 Major_ (or 🟡 Minor)
+               _🧹 Nitpick_ | _🔵 Trivial_
+               **One-line title in bold.**
+               Why it is wrong, with a concrete input or sequence where it fails.
+               A ```suggestion block with the replacement lines whenever the fix fits in the
+               commented lines (it must apply as-is: same indentation, complete lines),
+               otherwise a ```diff block.
+               <details><summary>🤖 Prompt for AI Agents</summary>
+               In @<file> around lines <a>-<b>, <what to change and why, self-contained>.
+               </details>
+
+               At most 5 nitpicks; leave the rest out.
+
+            2. Then one summary with `gh pr comment`:
+
+               ## Claude review · <HEAD short sha>
+               **Actionable comments posted: N** (nitpicks: M)
+               ### Walkthrough
+               One paragraph: what the PR changes and why, in plain words.
+               ### Changes
+               | Cohort / File(s) | Summary |
+               |---|---|
+               (group related files, one row per group, newest behaviour described)
+               ### Sequence diagram
+               A ```mermaid sequenceDiagram when the PR changes a flow between components;
+               leave the section out otherwise.
+               ### Estimated code review effort
+               🎯 N (Trivial | Simple | Moderate | Complex | Critical) | ⏱️ ~M minutes
+               ### Verdict
+               One line: ready to merge, or what must change first.
+
+               On `synchronize`: the heading says "Claude review (incremental)", the Walkthrough
+               covers only the new commits, and leave out Changes rows that did not change.
+            Only post GitHub comments.
+          claude_args: --allowedTools "${{ env.TOOLS }}"
+
+  security:
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.user.type != 'Bot'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    concurrency:
+      group: claude-security-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          prompt: |
+            REPO: ${{ github.repository }}
+            PR NUMBER: ${{ github.event.pull_request.number }}
+            EVENT: ${{ github.event.action }}
+            The PR branch is checked out with full history; read CLAUDE.md if there is one.
+
+            You are an offensive security tester reviewing this PR, the way Strix does: think
+            like an attacker, and report only vulnerabilities you can prove.
+
+            1. Map the attack surface the PR touches: routes and handlers, auth and session
+               checks, input parsing, file uploads, database queries, shell and subprocess
+               calls, templates and HTML output, redirects, outbound requests, deserialisation,
+               crypto and secrets, CI workflows, dependencies added or bumped, config and
+               permissions. On `synchronize`, focus on what changed since the last
+               "Claude security review" comment (`gh pr view --comments`), and never repeat a
+               finding already posted.
+            2. For each candidate, trace the data from an attacker-controlled source to the
+               dangerous sink through the real code, including code outside the diff. Check
+               what validation, escaping, auth or framework protection sits in between.
+               Classes: injection (SQL, NoSQL, command, template, LDAP), XSS, SSRF, path
+               traversal, IDOR and broken access control, auth bypass, CSRF, open redirect,
+               insecure deserialisation, XXE, race conditions on money or state, mass
+               assignment, secrets in code or logs, weak crypto, prototype pollution, ReDoS,
+               supply chain (new dependency, unpinned action, script injection in workflows).
+            3. Keep a finding only with a concrete proof of concept: the exact request, payload
+               or input, and what the attacker gets. No proof, no finding.
+
+            For each vulnerability, an inline comment on the sink line
+            (mcp__github_inline_comment__create_inline_comment, confirmed: true):
+
+            _🛡️ Security_ | _<🔴 Critical / 🟠 High / 🟡 Medium / 🔵 Low>_ | <CWE-id: name>
+            **One-line title in bold.**
+            **Attack path:** source → steps → sink, with file:line references.
+            **Proof of concept:** the exact request, payload or input, in a code block.
+            **Impact:** what an attacker gains.
+            **Fix:** a ```suggestion block when it fits in the commented lines, else a ```diff.
+
+            Then one summary with `gh pr comment`:
+
+            ## 🛡️ Claude security review · <HEAD short sha>
+            | # | Severity | Vulnerability | CWE | Location |
+            |---|---|---|---|---|
+            One line on what attack surface you checked. With no proven vulnerability, the
+            table is left out and the summary says "No exploitable vulnerabilities found" and
+            what was checked.
+            Only post GitHub comments.
+          claude_args: --allowedTools "${{ env.TOOLS }}"
 
   respond:
     # "@claude ..." in a PR or issue comment or review: answers, and can push fixes to the PR branch

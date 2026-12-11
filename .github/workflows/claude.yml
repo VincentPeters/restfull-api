@@ -46,7 +46,8 @@ jobs:
             Scope: on `opened`, `reopened` or `ready_for_review`, the whole PR (`gh pr diff`).
             On `synchronize`, read the earlier "Claude review" comments with
             `gh pr view --comments`, take the last reviewed HEAD sha from them, and review only
-            `git diff <that sha> HEAD`. Never repeat a comment that is already on the PR.
+            `git diff <that sha> HEAD`; with no earlier "Claude review" comment, review the
+            whole PR as on `opened`. Never repeat a comment that is already on the PR.
 
             Look for: bugs and edge cases, broken behaviour, race conditions, missing error
             handling at boundaries, data loss, performance traps, breaks of CLAUDE.md rules,
@@ -124,8 +125,8 @@ jobs:
                calls, templates and HTML output, redirects, outbound requests, deserialisation,
                crypto and secrets, CI workflows, dependencies added or bumped, config and
                permissions. On `synchronize`, focus on what changed since the last
-               "Claude security review" comment (`gh pr view --comments`), and never repeat a
-               finding already posted.
+               "Claude security review" comment (`gh pr view --comments`; with none, the whole
+               PR), and never repeat a finding already posted.
             2. For each candidate, trace the data from an attacker-controlled source to the
                dangerous sink through the real code, including code outside the diff. Check
                what validation, escaping, auth or framework protection sits in between.
